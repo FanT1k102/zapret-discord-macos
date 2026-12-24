@@ -1,0 +1,55 @@
+#!/bin/bash
+set -euo pipefail
+
+[[ $# -le 1 ]] || { printf '%s\n' 'Использование: ./youtube-test.sh [сервер.googlevideo.com]' >&2; exit 2; }
+cdn=${1:-redirector.googlevideo.com}
+if [[ ! $cdn =~ ^([A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?\.)+googlevideo\.com$ || ${#cdn} -gt 253 ]]; then
+    printf '%s\n' 'Укажи только имя сервера *.googlevideo.com, без ссылки и параметров.' >&2
+    exit 2
+fi
+command -v curl >/dev/null || { printf '%s\n' 'Для проверки нужна команда curl.' >&2; exit 2; }
+
+case $(uname -s) in
+    Darwin)
+        iface=$(route -n get -inet default 2>/dev/null | awk '/interface:/{print $2; exit}') || iface=
+        if [[ ! $iface =~ ^en[0-9]+$ ]]; then
+            printf 'По умолчанию используется %s. Для проверки Zapret подключись напрямую через Wi-Fi или Ethernet.\n' "${iface:-неизвестный интерфейс}"
+            exit 2
+        fi
+        pidfiles=(/var/run/zapret-discord-local/engine.pid)
+        address_family=(-4)
+        ;;
+    Linux)
+        pidfiles=(/run/zapret-discord-local.*/engine.pid)
+        address_family=()
+        ;;
+    *) printf '%s\n' 'Проверка предназначена для macOS и Linux.' >&2; exit 2 ;;
+esac
+
+engine_running=
+for pidfile in "${pidfiles[@]}"; do
+    [[ -r $pidfile ]] || continue
+    read -r pid < "$pidfile" || continue
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || continue
+    if [[ $(ps -p "$pid" -o comm= 2>/dev/null) == *nfqws2 ]]; then
+        engine_running=1
+        break
+    fi
+done
+if [[ -z $engine_running ]]; then
+    printf '%s\n' 'Движок Zapret не запущен. Тест покажет состояние прямого подключения.'
+fi
+
+check_host() {
+    local host=$1 result error_code
+    if result=$(curl "${address_family[@]}" -s -I --noproxy '*' --connect-timeout 5 --max-time 10 \
+        -o /dev/null -w 'HTTP %{http_code}, TCP %{time_connect} c, TLS %{time_appconnect} c' "https://$host/generate_204"); then
+        printf '%s — %s\n' "$host" "$result"
+    else
+        error_code=$?
+        printf '%s — %s, ошибка curl %d\n' "$host" "${result:-нет ответа}" "$error_code"
+    fi
+}
+
+check_host www.youtube.com
+check_host "$cdn"

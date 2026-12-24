@@ -1,0 +1,166 @@
+# shellcheck shell=bash
+# Profiles come from Flowseal general.bat, general (ALT14).bat and YouTube WS.
+tcp_ports=443,2053,2083,2087,2096,8443
+voice_ports=19294-19344,50000-50100
+udp_ports=443,$voice_ports
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+parse_options() {
+    check_only=
+    alternate=
+    youtube_tcp_only=
+    youtube_alternate=
+    while (( $# )); do
+        case $1 in
+            --check) check_only=1 ;;
+            --alt) alternate=1 ;;
+            --youtube-tcp) youtube_tcp_only=1 ;;
+            --youtube-alt) youtube_alternate=1 ;;
+            *) fail "Использование: ./start.sh [--check] [--alt] [--youtube-tcp] [--youtube-alt]" ;;
+        esac
+        shift
+    done
+}
+
+build_profile() {
+    local data=$1
+    local -a voice media tls quic samples alternate_quic youtube_tls youtube_quic youtube_cdn
+    voice=(--lua-desync=fake:blob=discord_voice:repeats=6)
+    media=(--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=media_tls)
+    tls=(--lua-desync=multisplit:pos=1:seqovl=568:seqovl_pattern=discord_tls)
+    quic=(--lua-desync=fake:blob=discord_quic:repeats=6)
+    youtube_tls=(--lua-desync=multisplit:pos=1:seqovl=681:seqovl_pattern=media_tls:ip_id=zero)
+    youtube_quic=("${quic[@]}")
+    # Reuse the CDN-specific ClientHello split from Flowseal's ws-disorder profile.
+    youtube_cdn=(--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero)
+    samples=(
+        "--blob=media_tls:@$data/packets/tls_clienthello_www_google_com.bin"
+        "--blob=discord_quic:@$data/packets/quic_initial_www_google_com.bin"
+    )
+    if [[ -n $alternate || ( -n $youtube_alternate && -z $youtube_tcp_only ) ]]; then
+        samples+=(
+            "--blob=quic_google2:@$data/packets/quic_initial_www_google_com_2.bin"
+            "--blob=quic_google3:@$data/packets/quic_initial_www_google_com_3.bin"
+        )
+        alternate_quic=(
+            --lua-desync=fake:blob=quic_google2:repeats=6
+            --lua-desync=fake:blob=quic_google3:repeats=1
+            --lua-desync=udplen:increment=32:min=1200:max=1300
+        )
+    fi
+    if [[ -n $alternate ]]; then
+        samples+=(
+            "--blob=stun2:@$data/packets/stun2.bin"
+            "--blob=tls_sochi_park:@$data/packets/tls_clienthello_sochi_park.bin"
+        )
+        voice=(
+            --lua-desync=fake:blob=quic_google2:repeats=5
+            --lua-desync=fake:blob=discord_voice:repeats=2
+        )
+        media=(
+            --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=7
+            --lua-desync=multidisorder:pos=1,midsld
+        )
+        tls=(
+            --lua-desync=fake:blob=stun2:tcp_seq=-10000:tcp_ack=-66000:repeats=3
+            --lua-desync=fake:blob=tls_sochi_park:tcp_seq=-10000:tcp_ack=-66000:repeats=6
+            --lua-desync=multidisorder:pos=1,midsld
+        )
+        quic=("${alternate_quic[@]}")
+    else
+        samples+=("--blob=discord_tls:@$data/packets/tls_clienthello_4pda_to.bin")
+    fi
+    if [[ -n $youtube_alternate ]]; then
+        youtube_tls=(
+            --lua-desync=fake:blob=zero4:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=11
+            --lua-desync=fake:blob=fake_default_tls:tls_mod=rnd,dupsid,sni=www.google.com:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=7
+            --lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero
+        )
+        youtube_cdn=("${youtube_tls[@]}")
+        if [[ -z $youtube_tcp_only ]]; then
+            youtube_quic=("${alternate_quic[@]}")
+        fi
+    fi
+    if [[ -n $youtube_tcp_only ]]; then
+        youtube_quic=(--lua-desync=drop)
+    fi
+    profile=(
+        --debug=0 --ctrack-timeouts=45:120:20:45 --lua-gc=30
+        "--lua-init=@$data/lua/zapret-lib.lua"
+        "--lua-init=@$data/lua/zapret-antidpi.lua"
+        "--blob=discord_voice:@$data/packets/ACTIVE_DISCORD_UDP.bin"
+        "${samples[@]}"
+        --name=Discord-Voice "--filter-udp=$voice_ports" --filter-l7=discord,stun
+        --payload=discord_ip_discovery,stun "${voice[@]}"
+        --new --name=Discord-Media --filter-tcp=2053,2083,2087,2096,8443
+        --hostlist-domains=discord.media --payload=tls_client_hello "${media[@]}"
+        --new --name=Discord-HTTPS --filter-tcp=443 "--hostlist=$data/discord.txt"
+        --payload=tls_client_hello "${tls[@]}"
+        --new --name=Discord-QUIC --filter-udp=443 "--hostlist=$data/discord.txt"
+        --payload=quic_initial "${quic[@]}"
+        --new --name=YouTube-Video-HTTPS --filter-tcp=443 --hostlist-domains=googlevideo.com
+        --payload=tls_client_hello "${youtube_cdn[@]}"
+        --new --name=YouTube-HTTPS --filter-tcp=443 "--hostlist=$data/youtube.txt" --hostlist-exclude-domains=googlevideo.com
+        --payload=tls_client_hello "${youtube_tls[@]}"
+        --new --name=YouTube-QUIC --filter-udp=443 "--hostlist=$data/youtube.txt"
+        --payload=quic_initial "${youtube_quic[@]}"
+    )
+}
+
+wait_for_engine() {
+    local attempt
+    for ((attempt=0; attempt<100; attempt++)); do
+        kill -0 "$engine_pid" 2>/dev/null || fail "nfqws2 завершился при запуске."
+        [[ ! -s "$runtime/engine.pid" ]] || return 0
+        sleep 0.1
+    done
+    fail "nfqws2 не запустился за 10 секунд."
+}
+
+stop_engine() {
+    if [[ -n ${engine_pid:-} ]]; then
+        kill "$engine_pid" 2>/dev/null || true
+        wait "$engine_pid" 2>/dev/null || true
+    fi
+}
+
+prepare_data() {
+    chmod 755 "$runtime"
+    mkdir -m 755 "$runtime/data"
+    cp -R "$data/lua" "$data/packets" "$data/discord.txt" "$data/youtube.txt" "$runtime/data/"
+    chmod -R a+rX "$runtime/data"
+    build_profile "$runtime/data"
+}
+
+report_status() {
+    local average rss ping_status memory_status
+    ping_status="команда ping недоступна"
+    if [[ -n $ping_command ]]; then
+        average=$("$ping_command" -n -c 3 -t 6 1.1.1.1 2>/dev/null \
+            | awk '/^(rtt|round-trip) /{split($4, times, "/"); print times[2]}') || true
+        ping_status=${average:+$average мс}
+    fi
+    rss=$(ps -p "$engine_pid" -o rss= 2>/dev/null) || true
+    memory_status=$(awk 'NF{printf "%.1f МиБ", $1 / 1024}' <<< "$rss")
+    printf '[%s] Пинг до 1.1.1.1: %s · память движка: %s\n' \
+        "$(date +%H:%M:%S)" "${ping_status:-нет ответа}" "${memory_status:-нет данных}"
+}
+
+open_timer() {
+    mkfifo -m 600 "$runtime/timer"
+    # Holding both ends open lets the shell wait with a timeout without another process.
+    exec 3<>"$runtime/timer"
+    ping_command=$(command -v ping) || ping_command=
+    next_report=$((SECONDS + 600))
+}
+
+report_if_due() {
+    if (( SECONDS >= next_report )); then
+        report_status
+        next_report=$((SECONDS + 600))
+    fi
+}
